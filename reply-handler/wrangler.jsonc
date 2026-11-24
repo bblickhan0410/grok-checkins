@@ -1,0 +1,44 @@
+{
+  // Grok appointment-outcome check-ins: SISU watcher + Twilio reply handler
+  "name": "grok-replies",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  "kv_namespaces": [
+    { "binding": "STATE", "id": "c92c0f838fde4281a755489f159dd34a" }
+  ],
+  // Watcher runs every 15 minutes: scans SISU hourly during the day, sends texts in the evening (Central time).
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "vars": {
+    "SISU_TEAM_ID": "1200",
+    // SISU agent the team-wide client search runs as (Matt Smith).
+    "SISU_ADMIN_AGENT_ID": "6301",
+    // off | dry (report only, no texts) | live (create check-ins + send texts)
+    "WATCHER_MODE": "dry",
+    // TEST MODE: only these SISU client IDs are touched, and texts go only to the TEST_PHONE secret.
+    // Set to "*" to go live for everyone.
+    "ALLOWED_CLIENT_IDS": "6867121",
+    // Check in when "1st Time Appt Set" is between these many days ago and "1st Time Appt Met" is blank.
+    "CHECKIN_AFTER_DAYS": "0",
+    "CHECKIN_MAX_AGE_DAYS": "60",
+    // SISU is scanned hourly from SCAN_START_HOUR until SEND_END_HOUR.
+    "SCAN_START_HOUR": "8",
+    // Texts go out each evening between EVENING_HOUR and SEND_END_HOUR: the first one the evening the
+    // appointment is set, then one reminder every evening until the agent replies.
+    "EVENING_HOUR": "18",
+    "SEND_END_HOUR": "20",
+    "MAX_SENDS_PER_RUN": "25",
+    // Texting Roster Google Sheet (personal cells + consent). Leave ROSTER_SHEET_ID empty to use
+    // the manual upload (upload-agent-phones.ps1) instead.
+    "ROSTER_SHEET_ID": "1AhHUI1TsEjEr8WLobOktSmjQnScckTJvIEK1h71Alew",
+    "ROSTER_TAB": "Texting Roster",
+    // Duplicate SISU profiles for one person, "aliasId:mainId" (Heidi Allen = Haidemarie Allen).
+    "AGENT_ALIASES": "265708:268140",
+    "TZ_NAME": "America/Chicago",
+    "GROK_MODEL": "grok-4.20-0309-non-reasoning",
+    "MIN_CONFIDENCE": "0.75"
+  }
+  // Secrets (set with `wrangler secret put`): SISU_API_KEY, XAI_API_KEY, ADMIN_TOKEN, TEST_PHONE,
+  // TWILIO_AUTH_TOKEN, TWILIO_ACCOUNT_SID, TWILIO_MESSAGING_SERVICE_SID,
+  // GOOGLE_SA_JSON (service-account key JSON for reading the Texting Roster sheet)
+}
