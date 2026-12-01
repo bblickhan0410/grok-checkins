@@ -14,10 +14,11 @@
     // SISU agent the team-wide client search runs as (Matt Smith).
     "SISU_ADMIN_AGENT_ID": "6301",
     // off | dry (report only, no texts) | live (create check-ins + send texts)
-    "WATCHER_MODE": "dry",
+    "WATCHER_MODE": "live",
     // TEST MODE: only these SISU client IDs are touched, and texts go only to the TEST_PHONE secret.
     // Set to "*" to go live for everyone.
-    "ALLOWED_CLIENT_IDS": "6867121",
+    // 6873942 = David D Harker (Ben's client, pilot on 2026-12-01).
+    "ALLOWED_CLIENT_IDS": "6873942",
     // Check in when "1st Time Appt Set" is between these many days ago and "1st Time Appt Met" is blank.
     "CHECKIN_AFTER_DAYS": "0",
     "CHECKIN_MAX_AGE_DAYS": "60",
