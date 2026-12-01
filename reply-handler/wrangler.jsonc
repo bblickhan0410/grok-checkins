@@ -28,6 +28,9 @@
     "EVENING_HOUR": "18",
     "SEND_END_HOUR": "20",
     "MAX_SENDS_PER_RUN": "25",
+    // Met but not signed: ask about signing again every this-many days until "yes", "no longer
+    // working with them", or a Signed Date shows in SISU.
+    "SIGN_FOLLOWUP_DAYS": "1",
     // Texting Roster Google Sheet (personal cells + consent). Leave ROSTER_SHEET_ID empty to use
     // the manual upload (upload-agent-phones.ps1) instead.
     "ROSTER_SHEET_ID": "1AhHUI1TsEjEr8WLobOktSmjQnScckTJvIEK1h71Alew",

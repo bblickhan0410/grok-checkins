@@ -43,6 +43,7 @@ export default {
         if (request.method === "GET" && url.pathname === "/admin/scan-report") return adminScanReport(env);
         if (request.method === "POST" && url.pathname === "/admin/agent-phones") return adminPutPhones(request, env);
         if (request.method === "GET" && url.pathname === "/admin/agent-phones") return adminPhonesSummary(env);
+        if (request.method === "GET" && url.pathname === "/admin/flags") return adminFlags(env);
         if (request.method === "POST" && url.pathname === "/admin/sync-roster") return json(await syncRoster(env).catch((e) => ({ error: String(e) })));
         if (request.method === "GET" && url.pathname === "/admin/roster-report") return json(JSON.parse((await env.STATE.get("report:roster_sync")) || "{}"));
       }
@@ -75,9 +76,11 @@ async function runSchedule(env, { forceScan = false, ignoreHours = false } = {})
   const sendHours = local.hour >= evening && local.hour < endHour;
   if (!scanHours && !ignoreHours) return { ...summary, skipped: `outside hours (${scanStart}:00-${endHour}:00)` };
 
-  // Scan SISU (and re-read the Texting Roster sheet) at most once an hour.
+  // Scan SISU (and re-read the Texting Roster sheet) at most once an hour, and always right before
+  // the first texts of the evening, so an outcome recorded in SISU before 6 PM cancels that text.
   const lastScan = Number((await env.STATE.get("meta:last_scan")) || 0);
-  if (forceScan || now.getTime() - lastScan > 55 * 60 * 1000) {
+  const firstEveningRun = sendHours && lastScan < eveningOf(env, local.date).getTime();
+  if (forceScan || firstEveningRun || now.getTime() - lastScan > 55 * 60 * 1000) {
     try { summary.roster = await syncRoster(env); } catch (err) { summary.roster = { error: String(err) }; console.error("roster sync failed", String(err)); }
     summary.scan = await scanSisu(env, mode, local);
     await env.STATE.put("meta:last_scan", String(now.getTime()));
@@ -94,6 +97,9 @@ async function scanSisu(env, mode, local) {
 
   // SISU returns at most 250 rows per page, so page through everything.
   const phoneBook = await getPhoneBook(env);
+  // Actual appointment dates come from Follow Up Boss (SISU only knows when it was set).
+  // Refreshed hourly during the day; the evening runs reuse the cached copy to stay light.
+  const fub = await getFubAppointments(env, local);
   const rows = [];
   for (let page = 1; page <= 20; page++) {
     const body = await sisu(env, "/v2/team/get-team-clients", {
@@ -113,7 +119,8 @@ async function scanSisu(env, mode, local) {
   // Close check-ins that SISU shows are already resolved (marked met / archived by hand) or that aged
   // out of the look-back window, so nobody keeps getting nightly texts about them.
   const openIds = new Set(open.map((c) => String(c.client_id)));
-  const closed = mode === "live" ? await closeResolvedCheckins(env, openIds) : 0;
+  const unsignedIds = new Set(rows.filter((c) => c.appt_dt && !c.signed_dt && c.status === "N").map((c) => String(c.client_id)));
+  const closed = mode === "live" ? await closeResolvedCheckins(env, openIds, unsignedIds) : 0;
 
   const candidates = [];
   let created = 0;
@@ -132,12 +139,20 @@ async function scanSisu(env, mode, local) {
     else if (!isTestMode(env) && !entry.cell) status = "no personal cell on roster";
     else if (!isTestMode(env) && !consented) status = "no consent on file";
     else status = "would text";
+    const clientName = `${c.first_name || ""} ${c.last_name || ""}`.trim();
+    const fubMatch = matchFubAppointment(fub, c.email, clientName, apptSet);
+    // First text: 6 PM on the FUB appointment day, or tonight if that day has passed or no match.
+    const firstTextDay = fubMatch && fubMatch.date > local.date ? fubMatch.date : local.date;
     const row = {
       client_id: String(c.client_id),
-      client_name: `${c.first_name || ""} ${c.last_name || ""}`.trim(),
+      client_name: clientName,
       agent: agent ? `${agent.first_name} ${agent.last_name}` : `agent ${c.agent_id}`,
       appt_set: apptSet,
       days_since_set: daysBetween(apptSet, local.date),
+      fub_appt_date: fubMatch ? fubMatch.date : null,
+      fub_appt_type: fubMatch ? fubMatch.type : null,
+      fub_match: fubMatch ? fubMatch.by : "none",
+      first_text_on: firstTextDay,
       status,
       roster: !entry ? "not on roster" : !entry.cell ? "no cell" : entry.consent ? "consented" : "needs consent",
     };
@@ -149,9 +164,14 @@ async function scanSisu(env, mode, local) {
 
     const record = {
       client_id: row.client_id, client_name: row.client_name, agent_id: String(c.agent_id),
-      agent_first_name: (agent && agent.first_name) || "", appt_date: "unknown", appt_label: `(set ${shortDate(apptSet)})`,
-      send_after: eveningOf(env, local.date).toISOString(), sent_count: 0, last_sent_at: null, last_reply: null,
-      created: new Date().toISOString(), source: "watcher",
+      agent_first_name: (agent && agent.first_name) || "",
+      // With a FUB match we know the real appointment day, so "met" alone needs no "which day?".
+      appt_date: fubMatch ? fubMatch.date : "unknown",
+      appt_label: fubMatch ? `on ${shortDate(fubMatch.date)}` : `(set ${shortDate(apptSet)})`,
+      appt_set: apptSet, fub_match: row.fub_match,
+      appt_type: fubMatch ? fubMatch.type : "", lead_source: c.lead_type || "",
+      send_after: eveningOf(env, firstTextDay).toISOString(), sent_count: 0, last_sent_at: null, last_reply: null,
+      active: false, created: new Date().toISOString(), source: "watcher",
     };
     const pending = (await getPending(env, phone)).filter((p) => p.client_id !== record.client_id);
     pending.push(record);
@@ -170,16 +190,76 @@ async function scanSisu(env, mode, local) {
   return { open_count: open.length, created, closed };
 }
 
-// Drops watcher check-ins whose client is no longer "set but not met" in the scan window.
-async function closeResolvedCheckins(env, openIds) {
+// ================================================================ Follow Up Boss appointment dates
+
+// Index of FUB appointments in a window around today, keyed by client email and client name:
+// { "e:<email>": [{date, type, created}], "n:<first last>": [...] }. Cached in KV for a day and
+// refreshed at most hourly, and never during the evening send window.
+async function getFubAppointments(env, local) {
+  const cached = JSON.parse((await env.STATE.get("cache:fub_appts")) || "null");
+  const evening = local.hour >= Number(env.EVENING_HOUR || 18);
+  if (!env.FUB_API_KEY) return cached ? cached.index : {};
+  if (cached && (evening || Date.now() - cached.at < 55 * 60 * 1000)) return cached.index;
+  try {
+    const auth = `Basic ${btoa(`${env.FUB_API_KEY}:`)}`;
+    const start = addDays(local.date, -Number(env.CHECKIN_MAX_AGE_DAYS || 60) - 7);
+    const end = addDays(local.date, 120);
+    const index = {};
+    for (let offset = 0, page = 0; page < 15; page++, offset += 100) {
+      const res = await fetch(`https://api.followupboss.com/v1/appointments?start=${start}&end=${end}&limit=100&offset=${offset}`, {
+        headers: { Authorization: auth, "X-System": "MSREG-Grok-Checkins" },
+      });
+      if (!res.ok) throw new Error(`FUB HTTP ${res.status}`);
+      const body = await res.json();
+      for (const a of body.appointments || []) {
+        if (!a.start) continue;
+        const entry = { date: localParts(env, new Date(a.start)).date, type: a.type || "", created: String(a.created || "").slice(0, 10) };
+        for (const inv of a.invitees || []) {
+          if (!inv.personId) continue; // agents are userIds; clients are personIds
+          if (inv.email) (index[`e:${String(inv.email).trim().toLowerCase()}`] ||= []).push(entry);
+          if (inv.name) (index[`n:${normName(inv.name)}`] ||= []).push(entry);
+        }
+      }
+      if ((body.appointments || []).length < 100) break;
+    }
+    await env.STATE.put("cache:fub_appts", JSON.stringify({ at: Date.now(), index }), { expirationTtl: 2 * 24 * 3600 });
+    return index;
+  } catch (err) {
+    console.error("FUB appointments failed", String(err));
+    return cached ? cached.index : {};
+  }
+}
+
+function normName(s) {
+  return String(s || "").toLowerCase().replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+// The FUB appointment that goes with a SISU "appointment set": among that client's FUB appointments
+// starting on or after the set date, prefer one BOOKED within 3 days of the set date (the same
+// booking), else the earliest. Matched by client email first, then by name.
+function matchFubAppointment(index, email, name, apptSet) {
+  const tryKey = (key, by) => {
+    const hits = (index[key] || []).filter((a) => a.date >= addDays(apptSet, -1)).sort((x, y) => (x.date < y.date ? -1 : 1));
+    if (!hits.length) return null;
+    const sameBooking = hits.find((a) => a.created && Math.abs(daysBetween(a.created, apptSet)) <= 3);
+    return { ...(sameBooking || hits.at(0)), by: sameBooking ? by : `${by}, booked later` };
+  };
+  return (email && tryKey(`e:${String(email).trim().toLowerCase()}`, "email")) || (name && tryKey(`n:${normName(name)}`, "name")) || null;
+}
+
+const isSigningStage = (i) => i.stage === "ask_signed" || i.stage === "sign_followup";
+
+// Drops watcher check-ins SISU shows are settled: an outcome check-in once the appointment is marked
+// met (or archived), a signing follow-up once a Signed Date appears (or archived), or either one
+// once it ages out of the scan window.
+async function closeResolvedCheckins(env, openIds, unsignedIds) {
   let closed = 0;
   const list = await env.STATE.list({ prefix: "pending:" });
   for (const key of list.keys) {
     const phone = key.name.slice("pending:".length);
     const items = JSON.parse((await env.STATE.get(key.name)) || "[]");
-    // Only watcher-created check-ins with an unknown date are tied to the scan; rescheduled or
-    // admin-started ones have their own date and are closed by the agent's reply.
-    const keep = items.filter((i) => i.source !== "watcher" || i.appt_date !== "unknown" || openIds.has(String(i.client_id)));
+    // Admin-started test check-ins are closed by a reply.
+    const keep = items.filter((i) => i.source !== "watcher" || (isSigningStage(i) ? unsignedIds : openIds).has(String(i.client_id)));
     if (keep.length !== items.length) {
       for (const i of items.filter((x) => !keep.includes(x))) {
         await writeLog(env, { action: "closed_resolved_in_sisu", client_id: i.client_id, phone_last4: phone.slice(-4), texts_sent: i.sent_count });
@@ -191,8 +271,10 @@ async function closeResolvedCheckins(env, openIds) {
   return closed;
 }
 
-// Sends every check-in that is due: the first text the evening it was created, then one reminder
-// each evening until the agent replies.
+// One check-in at a time per agent. Each evening an agent gets ONE text: a reminder about the
+// check-in they're already working on (the "active" one), or else the first text for their oldest
+// open appointment. When they reply, the confirmation carries the next appointment (nextInQueue),
+// so an agent with a backlog clears it as one conversation instead of getting a pile of texts.
 async function sendDueReminders(env, now, local) {
   const maxSends = Number(env.MAX_SENDS_PER_RUN || 25);
   let sends = 0, errors = 0, waiting = 0;
@@ -201,37 +283,85 @@ async function sendDueReminders(env, now, local) {
   for (const key of list.keys) {
     const phone = key.name.slice("pending:".length);
     const items = JSON.parse((await env.STATE.get(key.name)) || "[]");
-    let changed = false;
-    for (const item of items) {
-      if (now < new Date(item.send_after || 0)) continue;
-      if (sends >= maxSends) { waiting++; continue; } // picked up by the next run
-      const n = (item.sent_count || 0) + 1;
-      try {
-        await sendSms(env, phone, checkinMessage(n, item));
-        item.sent_count = n;
-        item.last_sent_at = now.toISOString();
-        item.send_after = eveningOf(env, addDays(local.date, 1)).toISOString();
-        delete item.send_error;
-        sends++;
-        await writeLog(env, { action: `sent_${n}`, client_id: item.client_id, phone_last4: phone.slice(-4) });
-      } catch (err) {
-        item.send_error = String(err).slice(0, 200);
-        item.send_after = new Date(now.getTime() + HOUR_MS).toISOString(); // back off an hour
-        errors++;
-        await writeLog(env, { action: `send_${n}_failed`, client_id: item.client_id, phone_last4: phone.slice(-4), error: item.send_error });
-      }
-      changed = true;
+    const due = (i) => now >= new Date(i.send_after || 0);
+    let item = items.find((i) => i.active);
+    if (!item) item = queueOrder(items.filter(due)).at(0);
+    if (!item || !due(item)) continue;
+    if (sends >= maxSends) { waiting++; continue; } // picked up by the next run
+
+    const n = (item.sent_count || 0) + 1;
+    try {
+      const msg = checkinMessage(n, item, items.length, local.date);
+      await sendSms(env, phone, msg);
+      for (const i of items) i.active = i === item;
+      item.history = [...(item.history || []), { w: "us", t: msg }].slice(-12);
+      item.followups = 0;
+      item.sent_count = n;
+      item.last_sent_at = now.toISOString();
+      item.send_after = eveningOf(env, addDays(local.date, 1)).toISOString();
+      delete item.send_error;
+      sends++;
+      await writeLog(env, { action: `sent_${n}`, client_id: item.client_id, phone_last4: phone.slice(-4), open_for_agent: items.length });
+    } catch (err) {
+      item.send_error = String(err).slice(0, 200);
+      item.send_after = new Date(now.getTime() + HOUR_MS).toISOString(); // back off an hour
+      errors++;
+      await writeLog(env, { action: `send_${n}_failed`, client_id: item.client_id, phone_last4: phone.slice(-4), error: item.send_error });
     }
-    if (changed) await putPending(env, phone, items);
+    await putPending(env, phone, items);
   }
   return { sends, errors, waiting };
 }
 
-function checkinMessage(n, item) {
+// Appointment outcomes before signing follow-ups; oldest appointment first within each.
+function queueOrder(items) {
+  const key = (i) => `${isSigningStage(i) ? 1 : 0}|${i.appt_set || ""}|${i.created || ""}`;
+  return [...items].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+}
+
+function checkinMessage(n, item, openCount = 1, today = "") {
   const first = item.agent_first_name || "there";
+  if (isSigningStage(item)) {
+    return `Matt Smith Real Estate Group: Hi ${first}, did ${item.client_name} sign an agreement yet? Reply "yes", "not yet", or "no longer working with them." Reply STOP to opt out.`;
+  }
   const appt = `your appt with ${item.client_name} ${item.appt_label || ""}`.trim();
-  if (n === 1) return `Matt Smith Real Estate Group: Hi ${first}, how did ${appt} go? Reply with the outcome and day, e.g. "met Tue, signed buyer agreement" or "no show, rescheduling." Reply STOP to opt out.`;
-  return `Matt Smith Real Estate Group reminder: Hi ${first}, we still need the outcome of ${appt}. A quick reply here updates your records. Reply STOP to opt out.`;
+  const queueNote = openCount > 1 ? ` (1 of ${openCount} open appts; we'll go one at a time)` : "";
+  // Texting on the appointment day itself: we know the day, so only the outcome is needed.
+  const dayKnown = item.appt_date && item.appt_date === today;
+  const how = dayKnown ? `Reply with the outcome, e.g. "met, signed buyer agreement" or "no show, rescheduling."` : `Reply with the outcome and day, e.g. "met Tue, signed buyer agreement" or "no show, rescheduling."`;
+  if (n === 1) return `Matt Smith Real Estate Group: Hi ${first}, how did ${appt} go?${queueNote} ${how} Reply STOP to opt out.`;
+  return `Matt Smith Real Estate Group reminder: Hi ${first}, we still need the outcome of ${appt}.${queueNote} A quick reply here updates your records. Reply STOP to opt out.`;
+}
+
+// After a check-in is resolved by a reply: make the agent's next due appointment the active one and
+// return the question to append to the confirmation text (or "" when they're all caught up).
+async function nextInQueue(env, phone, justHandledId = null, change = null) {
+  const now = new Date();
+  // Apply the caller's change (close or park the handled check-in) and pick the next one, then
+  // save once.
+  let items = await getPending(env, phone);
+  if (change) items = change(items).map((i) => (i.client_id === String(justHandledId) ? { ...i, active: false } : i));
+  // Never "next" the client the agent just answered about.
+  const next = queueOrder(items.filter((i) => !i.active && i.client_id !== String(justHandledId) && now >= new Date(i.send_after || 0))).at(0);
+  if (!next) {
+    if (change) await putPending(env, phone, items);
+    return "";
+  }
+  // Count only appointments still waiting today, not ones parked until tomorrow.
+  const waitingNow = items.filter((i) => now >= new Date(i.send_after || 0) || i === next).length;
+  const left = waitingNow > 1 ? ` (${waitingNow} left)` : "";
+  const question = isSigningStage(next)
+    ? `Next: did ${next.client_name} sign an agreement yet? Reply "yes", "not yet", or "no longer working with them."${left}`
+    : `Next: how did your appt with ${next.client_name} ${next.appt_label || ""} go?${left}`.replace(/\s+go\?/, " go?");
+  for (const i of items) i.active = i === next;
+  next.sent_count = (next.sent_count || 0) + 1;
+  next.last_sent_at = now.toISOString();
+  next.send_after = eveningOf(env, addDays(todayInfo(env).date, 1)).toISOString();
+  next.history = [...(next.history || []), { w: "us", t: question }].slice(-12);
+  next.followups = 0;
+  await putPending(env, phone, items);
+  await writeLog(env, { action: `sent_${next.sent_count}_chained`, client_id: next.client_id, phone_last4: phone.slice(-4), open_for_agent: items.length });
+  return ` ${question}`;
 }
 
 // EVENING_HOUR (e.g. 6 PM Central) on the given local date.
@@ -280,7 +410,11 @@ async function handleReply(env, phone, text, { dryRun }) {
     return out;
   }
 
-  const item = pending.length === 1 ? pending[0] : pickByName(pending, text);
+  // One agent can have several open check-ins, but only one is "active" (the last one we asked about).
+  // A reply goes to the active one unless it names a different open client.
+  // With no active one (e.g. right after a skip), use the client we texted about most recently.
+  const lastTouched = () => [...pending].sort((a, b) => String(b.last_touch || b.last_sent_at || "").localeCompare(String(a.last_touch || a.last_sent_at || ""))).at(0);
+  const item = pending.length === 1 ? pending[0] : pickByName(pending, text) || pending.find((p) => p.active) || lastTouched() || null;
   if (!item) {
     const out = { action: "ask_which", reply: `Thanks! Which client is this about: ${pending.map((p) => p.client_name).join(", ")}?` };
     await writeLog(env, { ...base, ...out });
@@ -288,42 +422,161 @@ async function handleReply(env, phone, text, { dryRun }) {
   }
 
   const allowed = clientAllowed(env, item.client_id);
+  // SISU is only written for allowed clients (test mode). A requested dry run saves nothing at all;
+  // otherwise the check-in queue (our own storage) is updated even in test mode.
   const effectiveDryRun = dryRun || !allowed;
-  // In a dry run nothing is saved: not SISU, not the pending check-in list.
-  const removePending = effectiveDryRun ? async () => {} : removePendingItem;
-  const updatePending = effectiveDryRun ? async () => {} : updatePendingItem;
   const finish = async (out) => {
-    if (effectiveDryRun) { out.dry_run = true; out.reply = `[TEST - nothing saved] ${out.reply}`; }
+    if (dryRun) { out.dry_run = true; out.reply = `[TEST - nothing saved] ${out.reply}`; }
+    else if (!allowed) { out.dry_run = true; out.reply = `[TEST - SISU not changed] ${out.reply}`; }
     await writeLog(env, { ...base, ...out });
     return out;
   };
 
   const today = todayInfo(env);
+  const clean = cleanReaction(text);
+  // The conversation so far about THIS appointment (our texts and the agent's replies), so Grok can
+  // read short answers like "yea" or "tuesday" in context. Older check-ins only kept last_reply.
+  const history = item.history || (item.last_reply ? [{ w: "agent", t: item.last_reply }] : []);
   let parsed;
   try {
-    parsed = await readReplyWithGrok(env, { today, client: item.client_name, appt_date: item.appt_date || "unknown", previous_reply: item.last_reply, reply: text });
+    parsed = await readReplyWithGrok(env, {
+      today, client: item.client_name, appt_set: item.appt_set || "unknown", appt_date: item.appt_date || "unknown",
+      appt_type: item.appt_type, lead_source: item.lead_source, history, reply: clean,
+    });
   } catch (err) {
     console.error("grok failed", String(err));
     return finish({ action: "grok_error", client_id: item.client_id, error: String(err), reply: "Thanks, got your message. We'll follow up shortly." });
   }
 
   const name = item.client_name;
-  const combinedReply = item.last_reply ? `${item.last_reply} / ${text}` : text;
+  const hasApptDate = item.appt_date && item.appt_date !== "unknown";
+  // The scheduled day (from FUB, or a reschedule the agent texted) is only assumed when the agent
+  // replies ON that day. A reply a day or more later gets asked which day they actually met.
+  const knownDate = hasApptDate && item.appt_date === today.date;
+  // Safeguard: only trust a met/signed date the agent actually gave (a day word), or the scheduled
+  // date when our last text offered it and they confirmed. Grok sometimes picks a day for "last week".
+  const agentWords = [...history.filter((h) => h.w === "agent").map((h) => h.t), clean].join(" ");
+  const lastUs = [...history].reverse().find((h) => h.w === "us");
+  const offeredDate = hasApptDate && lastUs && lastUs.t.includes(`scheduled for ${shortDate(item.appt_date)}`);
+  const confirmedOffered = offeredDate && parsed.appt_met_date === item.appt_date;
+  if (!knownDate && !mentionsDay(agentWords) && !confirmedOffered) { parsed.appt_met_date = null; parsed.signed_date = null; }
+
+  // Safeguard: a reply that doesn't ask anything is not a question ("Yea" was once read as one).
+  if (parsed.outcome === "question" && !/\?|^\s*(when|what|who|whose|which|where|why|how|is|was|did|do|can|could)\b|\bcall me\b|\bcan we talk\b|\btext me later\b/i.test(clean)) {
+    parsed.outcome = parsed.appt_met_date || /\b(y|ya|yea|yeah|yes|yep|yup|good|great|went well)\b/i.test(clean) ? "met" : "unclear";
+  }
+  // A met date the agent actually gave (a day word, checked above) is good enough at a lower
+  // confidence: their best recollection beats another follow-up question.
+  const dayGiven = parsed.outcome === "met" && parsed.appt_met_date && mentionsDay(agentWords);
+
+  const withHistory = (ours) => [...history, { w: "agent", t: clean }, ...(ours ? [{ w: "us", t: ours }] : [])].slice(-12);
+  const maxAsks = Number(env.MAX_FOLLOWUPS || 3);
+  const touch = new Date().toISOString();
+  // Learning that they met is progress: the follow-up count starts over for the "which day?" question.
+  const learnedMet = parsed.outcome === "met" && !item.known_met;
+  const askedSoFar = learnedMet ? 0 : Number(item.followups || 0);
+
+  // Park this appointment until tomorrow evening and move the agent on to their next one.
+  const later = (lead, action = "skipped") => settle({ action, client_id: item.client_id, parsed, reply: lead }, patchThis({
+    active: false, followups: 0, last_touch: touch, known_met: item.known_met || parsed.outcome === "met",
+    send_after: eveningOf(env, addDays(today.date, 1)).toISOString(), history: withHistory(lead),
+  }));
+  // Ask a follow-up about this client, at most MAX_FOLLOWUPS times in a row; then move on instead.
   const clarify = async (question) => {
-    await updatePending(env, phone, item.client_id, { last_reply: combinedReply });
+    if (askedSoFar >= maxAsks) return later(`No problem, I'll check back on ${name} tomorrow. Reply anytime with the outcome and day.`, "skipped_after_followups");
+    if (!dryRun) await makeActive(env, phone, item.client_id, { followups: askedSoFar + 1, last_touch: touch, known_met: item.known_met || parsed.outcome === "met", history: withHistory(question) });
     return finish({ action: "clarify", client_id: item.client_id, parsed, reply: question });
   };
-  const defaultAsk = `Sorry, I didn't catch that. How did your appt with ${name} go? e.g. "met Tue, signed buyer agreement" or "no show".`;
+  // A check-in is settled: apply its change to the agent's queue AND chain their next open
+  // appointment onto the confirmation, in ONE storage write (storage allows about one write per
+  // second to the same record, so two back-to-back writes could fail).
+  const settle = async (out, change) => {
+    if (!dryRun) out.reply += await nextInQueue(env, phone, item.client_id, change);
+    return finish(out);
+  };
+  const removeThis = (items) => items.filter((i) => i.client_id !== String(item.client_id));
+  const patchThis = (patch) => (items) => items.map((i) => (i.client_id === String(item.client_id) ? { ...i, ...patch } : i));
+  const defaultAsk = `Sorry, I didn't catch that. How did your appt with ${name} go? e.g. "met Tue, signed buyer agreement", "no show", or "skip" to come back to it later.`;
+
+  // Met but not signed: ask again about signing every evening (SIGN_FOLLOWUP_DAYS apart) until
+  // they say yes, say the client is lost, or SISU shows a Signed Date.
+  const signFollowUp = (out, metDate) => settle(out, patchThis({
+    stage: "sign_followup", met_date: metDate || item.met_date, known_met: true, active: false, followups: 0, last_touch: touch,
+    send_after: eveningOf(env, addDays(today.date, Number(env.SIGN_FOLLOWUP_DAYS || 1))).toISOString(),
+    history: withHistory(out.reply).slice(-6),
+  }));
+
+  // Answer to "Did they sign an agreement?" (the meeting is already recorded in SISU).
+  if (item.stage === "ask_signed" || item.stage === "sign_followup") {
+    // "Went with another agent", "not moving", "no longer working with them": stop asking.
+    const lost = parsed.outcome === "cancelled" || /\b(no longer|not working with|went with another|another agent|not moving|lost (them|the deal)|dead lead|fell through)\b/i.test(clean);
+    if (lost) {
+      return settle({ action: "lost", client_id: item.client_id, parsed, reply: `Thanks, noted. I'll stop asking about ${name}.` }, removeThis);
+    }
+    // The agent's own yes/no in THIS reply wins over anything earlier in the conversation
+    // (an earlier "not ready yet" must not turn today's "yes" into a no).
+    const saysYes = /^\s*(y|ya|yes|yep|yeah|yup|signed|they did|she did|he did|they signed|she signed|he signed)\b/i.test(clean);
+    const saysNo = /^\s*(no|nope|nah|not yet|not signed|negative)\b/i.test(clean);
+    const yes = saysYes || (!saysNo && parsed.signed === true);
+    const no = !yes && (saysNo || parsed.signed === false || parsed.outcome === "skip");
+    if (yes) {
+      // A day they name wins. Otherwise: answering right after the meeting = signed at the meeting;
+      // answering a later follow-up = signed since their last "not yet", so today.
+      const signedDate = (mentionsDay(clean) && parsed.signed_date) || (item.stage === "sign_followup" ? today.date : item.met_date) || today.date;
+      const sisuResult = effectiveDryRun
+        ? { dry_run: true, would_write: { signed_dt: signedDate } }
+        : await updateSisuClient(env, item.client_id, { signed_dt: signedDate });
+      if (sisuResult.error) {
+        return finish({ action: "sisu_error", client_id: item.client_id, parsed, sisu: sisuResult, reply: `Thanks! Got it for ${name}, but SISU didn't accept the signed date. The team will fix it.` });
+      }
+      const agreement = parsed.agreement_type === "listing_agreement" ? "Listing agreement" : parsed.agreement_type === "buyer_agreement" ? "Buyer agreement" : "Agreement";
+      const kept = sisuResult.skipped && sisuResult.skipped.signed_dt;
+      const reply = kept
+        ? `Thanks! SISU already had a signed date for ${name} (${shortDate(isoDate(kept))}), so I left it as is.`
+        : `Got it, SISU updated for ${name}: ${agreement} signed ${shortDate(signedDate)} ✅.`;
+      return settle({ action: kept ? "signed_already_set" : "signed_updated", client_id: item.client_id, parsed, sisu: sisuResult, reply }, removeThis);
+    }
+    if (no) {
+      const nextNote = parsed.next_step ? ` Noted: ${parsed.next_step}.` : "";
+      return signFollowUp({ action: "not_signed", client_id: item.client_id, parsed, reply: `Thanks, noted ${name} hasn't signed yet.${nextNote} I'll check back tomorrow.` });
+    }
+    if (Number(item.followups || 0) >= 1) {
+      return signFollowUp({ action: "signed_unanswered", client_id: item.client_id, parsed, reply: `No problem, I'll check back on ${name} tomorrow.` });
+    }
+    const again = `Just checking: did ${name} sign an agreement? Reply "yes" or "not yet."`;
+    if (!dryRun) await makeActive(env, phone, item.client_id, { followups: 1, last_touch: touch, history: withHistory(again) });
+    return finish({ action: "clarify_signed", client_id: item.client_id, parsed, reply: again });
+  }
+
+  // The agent wants to move on, or can't answer right now.
+  if (parsed.outcome === "skip") return later(`No problem, we'll come back to ${name} tomorrow.`);
+
+  // The agent says this client isn't theirs: stop asking them and flag it for the admins.
+  if (parsed.outcome === "not_mine") {
+    if (!dryRun) {
+      await env.STATE.put(`flag:${item.client_id}`, JSON.stringify({
+        at: new Date().toISOString(), reason: "agent says not their client", client_id: item.client_id, client_name: name,
+        sisu_agent_id: item.agent_id, agent_first_name: item.agent_first_name, phone_last4: phone.slice(-4), agent_reply: clean,
+      }), { expirationTtl: LOG_TTL_SECONDS });
+    }
+    return settle({ action: "flagged_not_mine", client_id: item.client_id, parsed, reply: `Thanks, I'll flag ${name} for the team to check who that appointment belongs to.` }, removeThis);
+  }
+
+  // The agent asked us something: answer from what we know, stay on this client.
+  if (parsed.outcome === "question") {
+    const answer = parsed.answer || `All I have is that the appt with ${name}${item.appt_set ? ` was set on ${shortDate(item.appt_set)}` : ""}. How did it go?`;
+    if (!dryRun) await makeActive(env, phone, item.client_id, { last_touch: touch, history: withHistory(answer) });
+    return finish({ action: "answered", client_id: item.client_id, parsed, reply: answer });
+  }
 
   // Anything ambiguous: ask, change nothing in SISU.
-  const minConf = Number(env.MIN_CONFIDENCE || 0.75);
+  const minConf = dayGiven ? 0.6 : Number(env.MIN_CONFIDENCE || 0.75);
   if (parsed.outcome === "unclear" || parsed.other_client_mentioned || Number(parsed.confidence || 0) < minConf) {
     return clarify(parsed.clarifying_question || defaultAsk);
   }
 
-  if (parsed.outcome === "met") {
-    const metDate = parsed.appt_met_date || (item.appt_date && item.appt_date !== "unknown" ? item.appt_date : null);
-    if (!metDate) return clarify(parsed.clarifying_question || `Great! What day did you meet with ${name}?`);
+  // Write "met" (and "signed") to SISU, confirm, and chain the next appointment.
+  const recordMet = async (metDate) => {
     const updates = { appt_dt: metDate };
     if (parsed.signed === true) updates.signed_dt = parsed.signed_date || metDate;
 
@@ -334,8 +587,6 @@ async function handleReply(env, phone, text, { dryRun }) {
     if (sisuResult.error) {
       return finish({ action: "sisu_error", client_id: item.client_id, parsed, sisu: sisuResult, reply: `Thanks! Got it for ${name}, but SISU didn't accept the update. The team will fix it.` });
     }
-    await removePending(env, phone, item.client_id);
-
     const agreement = parsed.agreement_type === "listing_agreement" ? "Listing agreement" : parsed.agreement_type === "buyer_agreement" ? "Buyer agreement" : "Agreement";
     const label = (field) => (field === "appt_dt" ? "Appt met" : `${agreement} signed`);
     // In a dry run, report what would be written.
@@ -343,42 +594,101 @@ async function handleReply(env, phone, text, { dryRun }) {
     const skipped = sisuResult.skipped || {};
     const done = Object.entries(written).map(([f, v]) => `${label(f)} ${shortDate(v)} ✅`);
     const kept = Object.entries(skipped).map(([f, v]) => `${label(f)} ${shortDate(isoDate(v))}`);
-    const nextNote = parsed.next_step ? ` Next: ${parsed.next_step}.` : "";
+    const nextNote = parsed.next_step ? ` Noted: ${parsed.next_step}.` : "";
     let reply;
     if (done.length && kept.length) reply = `Got it, SISU updated for ${name}: ${done.join(", ")}. Already in SISU, left as is: ${kept.join(", ")}.${nextNote}`;
     else if (done.length) reply = `Got it, SISU updated for ${name}: ${done.join(", ")}.${nextNote}`;
     else reply = `Thanks! SISU already had ${name}'s dates (${kept.join(", ")}), so I left them as is. If those are wrong, let the team know.${nextNote}`;
-    return finish({ action: done.length ? "updated" : "already_set", client_id: item.client_id, parsed, sisu: sisuResult, reply });
-  }
+    const action = done.length ? "updated" : "already_set";
+
+    // They met but didn't say whether anything was signed ("went well" isn't "signed"): ask once,
+    // staying on this client, unless SISU already has a Signed Date.
+    if (parsed.signed !== true && parsed.signed !== false && !sisuResult.has_signed) {
+      const ask = `${reply} Did they sign an agreement? Reply "yes" or "not yet."`;
+      if (!dryRun) await makeActive(env, phone, item.client_id, { stage: "ask_signed", met_date: metDate, known_met: true, followups: 0, last_touch: touch, history: withHistory(ask) });
+      return finish({ action: `${action}_asking_signed`, client_id: item.client_id, parsed, sisu: sisuResult, reply: ask });
+    }
+    // Met and clearly not signed yet ("not ready", "sending the BBA"): follow up on signing daily.
+    if (parsed.signed === false && !sisuResult.has_signed) {
+      return signFollowUp({ action: `${action}_not_signed`, client_id: item.client_id, parsed, sisu: sisuResult, reply: `${reply} I'll check back tomorrow on signing.` }, metDate);
+    }
+    return settle({ action, client_id: item.client_id, parsed, sisu: sisuResult, reply }, removeThis);
+  };
+
 
   if (parsed.outcome === "rescheduled") {
     if (!parsed.reschedule_date) return clarify(parsed.clarifying_question || `Got it. What day is the new appt with ${name}?`);
-    await updatePending(env, phone, item.client_id, {
+    // A "reschedule" to a day that has already passed: if they told us they met, they met that day
+    // ("we moved it to sunday" after "met"); otherwise ask whether it happened.
+    if (parsed.reschedule_date <= today.date) {
+      if (item.known_met || /\bmet\b|\bmeet\b|\bsigned\b/i.test(agentWords)) {
+        parsed.outcome = "met"; parsed.appt_met_date = parsed.reschedule_date; parsed.reschedule_date = null;
+      } else {
+        return clarify(`Did you end up meeting with ${name} on ${shortDate(parsed.reschedule_date)}?`);
+      }
+    }
+  }
+
+  if (parsed.outcome === "met") {
+    const metDate = parsed.appt_met_date || (knownDate ? item.appt_date : null);
+    // We know they met; the only thing missing is the day, so ask exactly that (offering the
+    // scheduled day when we have one, so "yes" is enough if it's right).
+    if (!metDate) {
+      return clarify(hasApptDate
+        ? `Great! What day did you meet with ${name}? It was scheduled for ${shortDate(item.appt_date)}; reply "yes" if that's right, or the actual day.`
+        : `Great! What day did you meet with ${name}? Your best guess is fine.`);
+    }
+    return recordMet(metDate);
+  }
+
+  if (parsed.outcome === "rescheduled") {
+    return settle({ action: "rescheduled", client_id: item.client_id, parsed, reply: `Got it, ${name} moved to ${shortDate(parsed.reschedule_date)}. I'll check back after that appt.` }, patchThis({
       appt_date: parsed.reschedule_date, appt_label: `on ${shortDate(parsed.reschedule_date)}`,
-      send_after: eveningOf(env, parsed.reschedule_date).toISOString(), sent_count: 0, last_sent_at: null, last_reply: null,
-    });
-    return finish({ action: "rescheduled", client_id: item.client_id, parsed, reply: `Got it, ${name} moved to ${shortDate(parsed.reschedule_date)}. I'll check back after that appt.` });
+      send_after: eveningOf(env, parsed.reschedule_date).toISOString(), sent_count: 0, last_sent_at: null, last_reply: null, active: false,
+      history: [], followups: 0,
+    }));
   }
 
   if (parsed.outcome === "no_show") {
-    await removePending(env, phone, item.client_id);
-    return finish({ action: "no_show", client_id: item.client_id, parsed, reply: `Thanks, noted ${name} as a no-show. If you rebook, reply with the new date.` });
+    return settle({ action: "no_show", client_id: item.client_id, parsed, reply: `Thanks, noted ${name} as a no-show. If you rebook, reply with the new date.` }, removeThis);
   }
 
   if (parsed.outcome === "cancelled") {
-    await removePending(env, phone, item.client_id);
-    return finish({ action: "cancelled", client_id: item.client_id, parsed, reply: `Thanks, noted ${name} as cancelled.` });
+    return settle({ action: "cancelled", client_id: item.client_id, parsed, reply: `Thanks, noted ${name} as cancelled.` }, removeThis);
   }
 
   return clarify(defaultAsk);
 }
 
+// The one open client whose first or last name appears as a whole word in the reply, if exactly one does.
 function pickByName(pending, text) {
-  const lower = text.toLowerCase();
+  const words = new Set(text.toLowerCase().split(/[^a-z']+/).filter(Boolean));
   const hits = pending.filter((p) =>
-    String(p.client_name).toLowerCase().split(/\s+/).some((t) => t.length > 2 && lower.includes(t))
+    String(p.client_name).toLowerCase().split(/[^a-z']+/).some((t) => t.length > 2 && words.has(t))
   );
   return hits.length === 1 ? hits[0] : null;
+}
+
+// True when the text names a day or date ("tuesday", "today", "yesterday", "11/24", "Nov 24", "the 24th").
+function mentionsDay(text) {
+  return /\b(mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat|sun)(day)?\b|\b(today|tonight|yesterday|last night)\b|\bthis (morning|afternoon|evening)\b|\b\d{1,2}[\/-]\d{1,2}\b|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b|\b\d{1,2}(st|nd|rd|th)\b/i.test(String(text));
+}
+
+// iPhone/Android reactions arrive as text with a copy of our message ('👍 to “…”', 'Liked “…”').
+// Keep the reaction, drop the quoted copy.
+function cleanReaction(text) {
+  const t = String(text).trim();
+  let m = /^([\s\S]{1,24}?)\s+to\s+[“"][\s\S]*[”"]$/.exec(t);
+  if (m) return `${m[1].trim()} (a reaction to our last text)`;
+  m = /^(Liked|Loved|Laughed at|Emphasized|Questioned|Disliked)\s+[“"][\s\S]*[”"]$/i.exec(t);
+  if (m) return `${m[1]} (a reaction to our last text)`;
+  return t;
+}
+
+// Makes one check-in the agent's active one (and only that one), applying an optional patch to it.
+async function makeActive(env, phone, clientId, patch = {}) {
+  const items = (await getPending(env, phone)).map((p) => ({ ...p, active: p.client_id === String(clientId), ...(p.client_id === String(clientId) ? patch : {}) }));
+  await putPending(env, phone, items);
 }
 
 function isTestMode(env) {
@@ -392,9 +702,11 @@ function clientAllowed(env, clientId) {
 
 // ================================================================ Grok
 
-async function readReplyWithGrok(env, { today, client, appt_date, previous_reply, reply }) {
-  let user = `today: ${today.date} (${today.weekday})\nclient: ${client}\nappt_date: ${appt_date}`;
-  if (previous_reply) user += `\nprevious_reply: ${previous_reply}`;
+async function readReplyWithGrok(env, { today, client, appt_set, appt_date, appt_type, lead_source, history = [], reply }) {
+  let user = `today: ${today.date} (${today.weekday})\nclient: ${client}\nappt_set: ${appt_set}\nappt_date: ${appt_date}`;
+  if (appt_type) user += `\nappt_type: ${appt_type}`;
+  if (lead_source) user += `\nlead_source: ${lead_source}`;
+  if (history.length) user += `\nconversation:\n${history.map((h) => `${h.w === "us" ? "US" : "AGENT"}: ${h.t}`).join("\n")}`;
   user += `\nreply: ${reply}`;
   const res = await fetch(XAI_URL, {
     method: "POST",
@@ -558,13 +870,13 @@ async function updateSisuClient(env, clientId, updates) {
       if (current[field]) skipped[field] = current[field];
       else write[field] = value;
     }
-    if (Object.keys(write).length === 0) return { written: {}, skipped };
+    if (Object.keys(write).length === 0) return { written: {}, skipped, has_signed: Boolean(current.signed_dt) };
     await sisu(env, `/v1/client/edit-client/${encodeURIComponent(clientId)}`, {
       method: "PUT",
       body: JSON.stringify({ first_name: current.first_name, last_name: current.last_name, type_id: current.type_id, ...write }),
     });
     const after = await getSisuClient(env, clientId);
-    return { written: write, skipped, verified: Object.keys(write).every((f) => Boolean(after[f])) };
+    return { written: write, skipped, verified: Object.keys(write).every((f) => Boolean(after[f])), has_signed: Boolean(after.signed_dt) };
   } catch (err) {
     console.error("sisu update failed", String(err));
     return { error: String(err) };
@@ -591,21 +903,34 @@ async function adminStart(request, env) {
   const apptDate = body.appt_date || todayInfo(env).date;
   const record = {
     client_id: String(body.client_id), client_name: clientName, agent_id: String(client.agent_id), agent_first_name: agentFirst,
-    appt_date: apptDate, appt_label: apptDate === "unknown" ? "" : `on ${shortDate(apptDate)}`,
+    appt_set: client.appt_set_dt ? isoDate(client.appt_set_dt) : "",
+    appt_type: body.appt_type || "", lead_source: client.lead_type || "",
+    appt_date: apptDate,
+    appt_label: apptDate !== "unknown" ? `on ${shortDate(apptDate)}` : client.appt_set_dt ? `(set ${shortDate(isoDate(client.appt_set_dt))})` : "",
     send_after: new Date().toISOString(), sent_count: 0, last_sent_at: null, last_reply: null,
     created: new Date().toISOString(), source: "admin",
   };
 
   let sent = false;
   let sendError = null;
-  if (body.send === true) {
-    try { await sendSms(env, phone, checkinMessage(1, record)); sent = true; } catch (err) { sendError = String(err); }
-  }
-  // Treat as already asked either way; daily reminders start tomorrow evening.
-  record.sent_count = 1;
-  record.last_sent_at = new Date().toISOString();
-  record.send_after = eveningOf(env, addDays(todayInfo(env).date, 1)).toISOString();
   const pending = (await getPending(env, phone)).filter((p) => p.client_id !== record.client_id);
+  if (body.queue === true) {
+    // Queued behind the agent's active check-in: asked later, one at a time.
+    record.active = false;
+  } else {
+    const msg = checkinMessage(1, record, pending.length + 1, todayInfo(env).date);
+    if (body.send === true) {
+      try { await sendSms(env, phone, msg); sent = true; } catch (err) { sendError = String(err); }
+    }
+    record.history = [{ w: "us", t: msg }];
+    record.followups = 0;
+    // Treat as already asked either way; daily reminders start tomorrow evening.
+    for (const p of pending) p.active = false;
+    record.active = true;
+    record.sent_count = 1;
+    record.last_sent_at = new Date().toISOString();
+    record.send_after = eveningOf(env, addDays(todayInfo(env).date, 1)).toISOString();
+  }
   pending.push(record);
   await putPending(env, phone, pending);
   await writeLog(env, { action: "start", client_id: record.client_id, phone_last4: phone.slice(-4), sent, sendError });
@@ -637,7 +962,7 @@ async function adminPending(env) {
   const out = [];
   for (const k of list.keys) {
     const items = JSON.parse((await env.STATE.get(k.name)) || "[]");
-    out.push({ phone_last4: k.name.slice(-4), items: items.map((i) => ({ client_id: i.client_id, client_name: i.client_name, appt_label: i.appt_label, sent_count: i.sent_count, send_after: i.send_after, send_error: i.send_error })) });
+    out.push({ phone_last4: k.name.slice(-4), items: items.map((i) => ({ client_id: i.client_id, client_name: i.client_name, stage: i.stage || "outcome", active: Boolean(i.active), appt_label: i.appt_label, sent_count: i.sent_count, send_after: i.send_after, send_error: i.send_error })) });
   }
   return json(out);
 }
@@ -671,6 +996,14 @@ async function adminPhonesSummary(env) {
     consented: entries.filter((e) => e.cell && e.consent).length,
     awaiting_consent: entries.filter((e) => e.cell && !e.consent).map((e) => e.name),
   });
+}
+
+// Appointments an agent said aren't theirs, for the admins to reassign in SISU.
+async function adminFlags(env) {
+  const list = await env.STATE.list({ prefix: "flag:" });
+  const out = [];
+  for (const k of list.keys) out.push(JSON.parse((await env.STATE.get(k.name)) || "{}"));
+  return json(out);
 }
 
 async function adminScanReport(env) {
@@ -727,9 +1060,19 @@ async function getPending(env, phone) {
   return JSON.parse((await env.STATE.get(`pending:${phone}`)) || "[]");
 }
 
+// Storage allows about one write per second to the same record; if a write is throttled, wait
+// and retry instead of failing the agent's reply.
 async function putPending(env, phone, items) {
-  if (items.length === 0) await env.STATE.delete(`pending:${phone}`);
-  else await env.STATE.put(`pending:${phone}`, JSON.stringify(items));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (items.length === 0) await env.STATE.delete(`pending:${phone}`);
+      else await env.STATE.put(`pending:${phone}`, JSON.stringify(items));
+      return;
+    } catch (err) {
+      if (attempt >= 3) throw err;
+      await new Promise((r) => setTimeout(r, 1100));
+    }
+  }
 }
 
 async function removePendingItem(env, phone, clientId) {
