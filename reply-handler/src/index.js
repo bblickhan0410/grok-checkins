@@ -315,7 +315,7 @@ async function sendDueReminders(env, now, local) {
 
 // Appointment outcomes before signing follow-ups; oldest appointment first within each.
 function queueOrder(items) {
-  const key = (i) => `${isSigningStage(i) ? 1 : 0}|${i.appt_set || ""}|${i.created || ""}`;
+  const key = (i) => `${isSigningStage(i) || i.stage === "resched_followup" ? 1 : 0}|${i.appt_set || ""}|${i.created || ""}`;
   return [...items].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
 }
 
@@ -335,8 +335,15 @@ const SENT_OUT = /\b(send|sending|sent|being sent|docusign|dotloop|out for signa
 const listingGoingOut = (item, text, parsed) =>
   isSeller(item) && (SENT_OUT.test(text || "") || SENT_OUT.test(parsed.next_step || ""));
 
+// The agent says the lead is gone ("lost", "went with another agent", "not moving").
+const LOST_RE = /\b(lost|no longer|not working with|went with another|another agent|not moving|dead lead|fell through)\b/i;
+const reschedQuestion = (item) => `did the appt with ${item.client_name} get rescheduled? Reply with the new date, "not yet", or "lost" if they're no longer working with you.`;
+
 function checkinMessage(n, item, openCount = 1, today = "") {
   const first = item.agent_first_name || "there";
+  if (item.stage === "resched_followup") {
+    return `Matt Smith Real Estate Group: Hi ${first}, checking in: ${reschedQuestion(item)} Reply STOP to opt out.`;
+  }
   if (isSigningStage(item)) {
     return `Matt Smith Real Estate Group: Hi ${first}, did ${item.client_name} sign the ${agreementOf(item)} yet? Reply "yes", "not yet", or "no longer working with them." Reply STOP to opt out.`;
   }
@@ -367,8 +374,9 @@ async function nextInQueue(env, phone, justHandledId = null, change = null) {
   // Count only appointments still waiting today, not ones parked until tomorrow.
   const waitingNow = items.filter((i) => now >= new Date(i.send_after || 0) || i === next).length;
   const left = waitingNow > 1 ? ` (${waitingNow} left)` : "";
-  const question = isSigningStage(next)
-    ? `Next: did ${next.client_name} sign the ${agreementOf(next)} yet? Reply "yes", "not yet", or "no longer working with them."${left}`
+  const question = next.stage === "resched_followup" ? `Next: ${reschedQuestion(next)}${left}`
+    : isSigningStage(next)
+    ?`Next: did ${next.client_name} sign the ${agreementOf(next)} yet? Reply "yes", "not yet", or "no longer working with them."${left}`
     : `Next: how did your appt with ${next.client_name} ${next.appt_label || ""} go?${left}`.replace(/\s+go\?/, " go?");
   for (const i of items) i.active = i === next;
   next.sent_count = (next.sent_count || 0) + 1;
@@ -523,10 +531,17 @@ async function handleReply(env, phone, text, { dryRun }) {
     history: withHistory(out.reply).slice(-6),
   }));
 
+  // No-show or cancelled: ask weekly (RESCHED_FOLLOWUP_DAYS apart) whether it was rescheduled.
+  const reschedFollowUp = (out) => settle(out, patchThis({
+    stage: "resched_followup", active: false, followups: 0, last_touch: touch,
+    send_after: eveningOf(env, addDays(today.date, Number(env.RESCHED_FOLLOWUP_DAYS || 7))).toISOString(),
+    history: withHistory(out.reply).slice(-6),
+  }));
+
   // Answer to "Did they sign an agreement?" (the meeting is already recorded in SISU).
   if (item.stage === "ask_signed" || item.stage === "sign_followup") {
     // "Went with another agent", "not moving", "no longer working with them": stop asking.
-    const lost = parsed.outcome === "cancelled" || /\b(no longer|not working with|went with another|another agent|not moving|lost (them|the deal)|dead lead|fell through)\b/i.test(clean);
+    const lost = parsed.outcome === "cancelled" || LOST_RE.test(clean);
     if (lost) {
       return settle({ action: "lost", client_id: item.client_id, parsed, reply: `Thanks, noted. I'll stop asking about ${name}.` }, removeThis);
     }
@@ -567,6 +582,18 @@ async function handleReply(env, phone, text, { dryRun }) {
     const again = `Just checking: did ${name} sign the ${agreementOf(item)}? Reply "yes" or "not yet."`;
     if (!dryRun) await makeActive(env, phone, item.client_id, { followups: 1, last_touch: touch, history: withHistory(again) });
     return finish({ action: "clarify_signed", client_id: item.client_id, parsed, reply: again });
+  }
+
+  // Weekly "did it get rescheduled?" after a no-show or cancellation. Runs until the agent gives a
+  // new date, says the lead is lost, or SISU shows it met or archived (closeResolvedCheckins).
+  if (item.stage === "resched_followup") {
+    if (LOST_RE.test(clean)) {
+      return settle({ action: "resched_lost", client_id: item.client_id, parsed, reply: `Thanks, noted. I'll stop asking about ${name}. Please mark them as lost in SISU.` }, removeThis);
+    }
+    if (!["rescheduled", "met", "question"].includes(parsed.outcome)) {
+      return reschedFollowUp({ action: "resched_not_yet", client_id: item.client_id, parsed, reply: `No problem, I'll check back on ${name} next week.` });
+    }
+    // A new date, a meeting or a question: handled below like any other reply.
   }
 
   // The agent wants to move on, or can't answer right now.
@@ -671,18 +698,19 @@ async function handleReply(env, phone, text, { dryRun }) {
 
   if (parsed.outcome === "rescheduled") {
     return settle({ action: "rescheduled", client_id: item.client_id, parsed, reply: `Got it, ${name} moved to ${shortDate(parsed.reschedule_date)}. I'll check back after that appt.` }, patchThis({
-      appt_date: parsed.reschedule_date, appt_label: `on ${shortDate(parsed.reschedule_date)}`,
+      stage: null, appt_date: parsed.reschedule_date, appt_label: `on ${shortDate(parsed.reschedule_date)}`,
       send_after: eveningOf(env, parsed.reschedule_date).toISOString(), sent_count: 0, last_sent_at: null, last_reply: null, active: false,
       history: [], followups: 0,
     }));
   }
 
-  if (parsed.outcome === "no_show") {
-    return settle({ action: "no_show", client_id: item.client_id, parsed, reply: `Thanks, noted ${name} as a no-show. If you rebook, reply with the new date.` }, removeThis);
-  }
-
-  if (parsed.outcome === "cancelled") {
-    return settle({ action: "cancelled", client_id: item.client_id, parsed, reply: `Thanks, noted ${name} as cancelled.` }, removeThis);
+  // No-show or cancelled: follow up weekly until it's rescheduled or the lead is lost.
+  if (parsed.outcome === "no_show" || parsed.outcome === "cancelled") {
+    if (LOST_RE.test(clean)) {
+      return settle({ action: "lost", client_id: item.client_id, parsed, reply: `Thanks, noted. I'll stop asking about ${name}. Please mark them as lost in SISU.` }, removeThis);
+    }
+    const what = parsed.outcome === "no_show" ? "a no-show" : "cancelled";
+    return reschedFollowUp({ action: parsed.outcome, client_id: item.client_id, parsed, reply: `Thanks, noted ${name} as ${what}. I'll check in weekly to see if it gets rescheduled. Reply with the new date anytime, or "lost" if they're no longer working with you.` });
   }
 
   return clarify(defaultAsk);
