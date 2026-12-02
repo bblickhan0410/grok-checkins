@@ -169,7 +169,7 @@ async function scanSisu(env, mode, local) {
       appt_date: fubMatch ? fubMatch.date : "unknown",
       appt_label: fubMatch ? `on ${shortDate(fubMatch.date)}` : `(set ${shortDate(apptSet)})`,
       appt_set: apptSet, fub_match: row.fub_match,
-      appt_type: fubMatch ? fubMatch.type : "", lead_source: c.lead_type || "",
+      appt_type: fubMatch ? fubMatch.type : "", lead_source: c.lead_type || "", client_type: c.type_id || "",
       send_after: eveningOf(env, firstTextDay).toISOString(), sent_count: 0, last_sent_at: null, last_reply: null,
       active: false, created: new Date().toISOString(), source: "watcher",
     };
@@ -319,16 +319,33 @@ function queueOrder(items) {
   return [...items].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
 }
 
+// Seller or buyer: SISU's client type ("s"/"b"), or for older check-ins the FUB appointment type.
+// Both sides use SISU's Signed Date; only the wording differs.
+const isSeller = (i) => (i.client_type ? i.client_type === "s" : /seller|listing/i.test(i.appt_type || ""));
+const agreementOf = (i) => (isSeller(i) ? "listing agreement" : "buyer agreement");
+const agreementLabel = (parsed, i) =>
+  parsed.agreement_type === "listing_agreement" ? "Listing agreement"
+  : parsed.agreement_type === "buyer_agreement" ? "Buyer agreement"
+  : isSeller(i) ? "Listing agreement" : "Buyer agreement";
+
+// Seller whose listing agreement is going out for signature: thank them and remind them about the
+// SISU Met form (Melanie uses it).
+const MET_FORM_REMINDER = "Reminder: please fill out your SISU Met form for Melanie.";
+const SENT_OUT = /\b(send|sending|sent|being sent|docusign|dotloop|out for signature|waiting on signatures?)\b/i;
+const listingGoingOut = (item, text, parsed) =>
+  isSeller(item) && (SENT_OUT.test(text || "") || SENT_OUT.test(parsed.next_step || ""));
+
 function checkinMessage(n, item, openCount = 1, today = "") {
   const first = item.agent_first_name || "there";
   if (isSigningStage(item)) {
-    return `Matt Smith Real Estate Group: Hi ${first}, did ${item.client_name} sign an agreement yet? Reply "yes", "not yet", or "no longer working with them." Reply STOP to opt out.`;
+    return `Matt Smith Real Estate Group: Hi ${first}, did ${item.client_name} sign the ${agreementOf(item)} yet? Reply "yes", "not yet", or "no longer working with them." Reply STOP to opt out.`;
   }
   const appt = `your appt with ${item.client_name} ${item.appt_label || ""}`.trim();
   const queueNote = openCount > 1 ? ` (1 of ${openCount} open appts; we'll go one at a time)` : "";
   // Texting on the appointment day itself: we know the day, so only the outcome is needed.
   const dayKnown = item.appt_date && item.appt_date === today;
-  const how = dayKnown ? `Reply with the outcome, e.g. "met, signed buyer agreement" or "no show, rescheduling."` : `Reply with the outcome and day, e.g. "met Tue, signed buyer agreement" or "no show, rescheduling."`;
+  const ag = agreementOf(item);
+  const how = dayKnown ? `Reply with the outcome, e.g. "met, signed ${ag}" or "no show, rescheduling."` : `Reply with the outcome and day, e.g. "met Tue, signed ${ag}" or "no show, rescheduling."`;
   if (n === 1) return `Matt Smith Real Estate Group: Hi ${first}, how did ${appt} go?${queueNote} ${how} Reply STOP to opt out.`;
   return `Matt Smith Real Estate Group reminder: Hi ${first}, we still need the outcome of ${appt}.${queueNote} A quick reply here updates your records. Reply STOP to opt out.`;
 }
@@ -351,7 +368,7 @@ async function nextInQueue(env, phone, justHandledId = null, change = null) {
   const waitingNow = items.filter((i) => now >= new Date(i.send_after || 0) || i === next).length;
   const left = waitingNow > 1 ? ` (${waitingNow} left)` : "";
   const question = isSigningStage(next)
-    ? `Next: did ${next.client_name} sign an agreement yet? Reply "yes", "not yet", or "no longer working with them."${left}`
+    ? `Next: did ${next.client_name} sign the ${agreementOf(next)} yet? Reply "yes", "not yet", or "no longer working with them."${left}`
     : `Next: how did your appt with ${next.client_name} ${next.appt_label || ""} go?${left}`.replace(/\s+go\?/, " go?");
   for (const i of items) i.active = i === next;
   next.sent_count = (next.sent_count || 0) + 1;
@@ -496,7 +513,7 @@ async function handleReply(env, phone, text, { dryRun }) {
   };
   const removeThis = (items) => items.filter((i) => i.client_id !== String(item.client_id));
   const patchThis = (patch) => (items) => items.map((i) => (i.client_id === String(item.client_id) ? { ...i, ...patch } : i));
-  const defaultAsk = `Sorry, I didn't catch that. How did your appt with ${name} go? e.g. "met Tue, signed buyer agreement", "no show", or "skip" to come back to it later.`;
+  const defaultAsk = `Sorry, I didn't catch that. How did your appt with ${name} go? e.g. "met Tue, signed ${agreementOf(item)}", "no show", or "skip" to come back to it later.`;
 
   // Met but not signed: ask again about signing every evening (SIGN_FOLLOWUP_DAYS apart) until
   // they say yes, say the client is lost, or SISU shows a Signed Date.
@@ -515,8 +532,8 @@ async function handleReply(env, phone, text, { dryRun }) {
     }
     // The agent's own yes/no in THIS reply wins over anything earlier in the conversation
     // (an earlier "not ready yet" must not turn today's "yes" into a no).
-    const saysYes = /^\s*(y|ya|yes|yep|yeah|yup|signed|they did|she did|he did|they signed|she signed|he signed)\b/i.test(clean);
-    const saysNo = /^\s*(no|nope|nah|not yet|not signed|negative)\b/i.test(clean);
+    const saysYes = /^\s*(y|ya|yes|yep|yeah|yup|signed|they did|she did|he did|they signed|she signed|he signed|at the appt|at the appointment|at appt)\b/i.test(clean);
+    const saysNo = /^\s*(no|nope|nah|not yet|not signed|negative|being sent|sending|getting it sent|sent out)\b/i.test(clean);
     const yes = saysYes || (!saysNo && parsed.signed === true);
     const no = !yes && (saysNo || parsed.signed === false || parsed.outcome === "skip");
     if (yes) {
@@ -529,7 +546,7 @@ async function handleReply(env, phone, text, { dryRun }) {
       if (sisuResult.error) {
         return finish({ action: "sisu_error", client_id: item.client_id, parsed, sisu: sisuResult, reply: `Thanks! Got it for ${name}, but SISU didn't accept the signed date. The team will fix it.` });
       }
-      const agreement = parsed.agreement_type === "listing_agreement" ? "Listing agreement" : parsed.agreement_type === "buyer_agreement" ? "Buyer agreement" : "Agreement";
+      const agreement = agreementLabel(parsed, item);
       const kept = sisuResult.skipped && sisuResult.skipped.signed_dt;
       const reply = kept
         ? `Thanks! SISU already had a signed date for ${name} (${shortDate(isoDate(kept))}), so I left it as is.`
@@ -538,12 +555,15 @@ async function handleReply(env, phone, text, { dryRun }) {
     }
     if (no) {
       const nextNote = parsed.next_step ? ` Noted: ${parsed.next_step}.` : "";
+      if (listingGoingOut(item, clean, parsed)) {
+        return signFollowUp({ action: "not_signed_sent_out", client_id: item.client_id, parsed, reply: `Thanks! Noted the listing agreement for ${name} is going out for signature. ${MET_FORM_REMINDER} I'll check back tomorrow on signing.` });
+      }
       return signFollowUp({ action: "not_signed", client_id: item.client_id, parsed, reply: `Thanks, noted ${name} hasn't signed yet.${nextNote} I'll check back tomorrow.` });
     }
     if (Number(item.followups || 0) >= 1) {
       return signFollowUp({ action: "signed_unanswered", client_id: item.client_id, parsed, reply: `No problem, I'll check back on ${name} tomorrow.` });
     }
-    const again = `Just checking: did ${name} sign an agreement? Reply "yes" or "not yet."`;
+    const again = `Just checking: did ${name} sign the ${agreementOf(item)}? Reply "yes" or "not yet."`;
     if (!dryRun) await makeActive(env, phone, item.client_id, { followups: 1, last_touch: touch, history: withHistory(again) });
     return finish({ action: "clarify_signed", client_id: item.client_id, parsed, reply: again });
   }
@@ -587,7 +607,7 @@ async function handleReply(env, phone, text, { dryRun }) {
     if (sisuResult.error) {
       return finish({ action: "sisu_error", client_id: item.client_id, parsed, sisu: sisuResult, reply: `Thanks! Got it for ${name}, but SISU didn't accept the update. The team will fix it.` });
     }
-    const agreement = parsed.agreement_type === "listing_agreement" ? "Listing agreement" : parsed.agreement_type === "buyer_agreement" ? "Buyer agreement" : "Agreement";
+    const agreement = agreementLabel(parsed, item);
     const label = (field) => (field === "appt_dt" ? "Appt met" : `${agreement} signed`);
     // In a dry run, report what would be written.
     const written = sisuResult.dry_run ? updates : sisuResult.written || {};
@@ -604,13 +624,17 @@ async function handleReply(env, phone, text, { dryRun }) {
     // They met but didn't say whether anything was signed ("went well" isn't "signed"): ask once,
     // staying on this client, unless SISU already has a Signed Date.
     if (parsed.signed !== true && parsed.signed !== false && !sisuResult.has_signed) {
-      const ask = `${reply} Did they sign an agreement? Reply "yes" or "not yet."`;
+      // Sellers: "got the listing" often means the agreement still has to go out for signature.
+      const ask = isSeller(item)
+        ? `${reply} Did they sign the listing agreement at the appointment, or is it being sent out to sign?`
+        : `${reply} Did they sign the ${agreementOf(item)}? Reply "yes" or "not yet."`;
       if (!dryRun) await makeActive(env, phone, item.client_id, { stage: "ask_signed", met_date: metDate, known_met: true, followups: 0, last_touch: touch, history: withHistory(ask) });
       return finish({ action: `${action}_asking_signed`, client_id: item.client_id, parsed, sisu: sisuResult, reply: ask });
     }
     // Met and clearly not signed yet ("not ready", "sending the BBA"): follow up on signing daily.
     if (parsed.signed === false && !sisuResult.has_signed) {
-      return signFollowUp({ action: `${action}_not_signed`, client_id: item.client_id, parsed, sisu: sisuResult, reply: `${reply} I'll check back tomorrow on signing.` }, metDate);
+      const formNote = listingGoingOut(item, clean, parsed) ? ` Thanks! ${MET_FORM_REMINDER}` : "";
+      return signFollowUp({ action: `${action}_not_signed`, client_id: item.client_id, parsed, sisu: sisuResult, reply: `${reply}${formNote} I'll check back tomorrow on signing.` }, metDate);
     }
     return settle({ action, client_id: item.client_id, parsed, sisu: sisuResult, reply }, removeThis);
   };
@@ -904,7 +928,7 @@ async function adminStart(request, env) {
   const record = {
     client_id: String(body.client_id), client_name: clientName, agent_id: String(client.agent_id), agent_first_name: agentFirst,
     appt_set: client.appt_set_dt ? isoDate(client.appt_set_dt) : "",
-    appt_type: body.appt_type || "", lead_source: client.lead_type || "",
+    appt_type: body.appt_type || "", lead_source: client.lead_type || "", client_type: client.type_id || "",
     appt_date: apptDate,
     appt_label: apptDate !== "unknown" ? `on ${shortDate(apptDate)}` : client.appt_set_dt ? `(set ${shortDate(isoDate(client.appt_set_dt))})` : "",
     send_after: new Date().toISOString(), sent_count: 0, last_sent_at: null, last_reply: null,

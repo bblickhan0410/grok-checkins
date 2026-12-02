@@ -40,5 +40,11 @@
   {"today": "2026-12-01 (Tuesday)", "appt_date": "2026-11-20", "appt_set": "2026-11-18", "reply": "not my client, never booked that", "expect": {"outcome": "not_mine"}},
   {"today": "2026-12-01 (Tuesday)", "appt_date": "2026-11-20", "appt_set": "2026-11-18", "appt_type": "Seller Listing Consultation", "lead_source": "Zillow", "reply": "who is that?", "expect": {"outcome": "question", "answer": "not_null"}},
   {"today": "2026-12-01 (Tuesday)", "appt_date": "2026-10-08", "appt_set": "2026-10-06", "reply": "Yeah trav is signed.", "expect": {"outcome": "met|unclear"}},
-  {"today": "2026-12-01 (Tuesday)", "appt_date": "2026-10-08", "appt_set": "2026-10-06", "reply": "yes she signed", "expect": {"outcome": "met", "appt_met_date": "2026-10-08", "signed": "True"}}
+  {"today": "2026-12-01 (Tuesday)", "appt_date": "2026-10-08", "appt_set": "2026-10-06", "reply": "yes she signed", "expect": {"outcome": "met", "appt_met_date": "2026-10-08", "signed": "True"}},
+  {"appt_type": "Seller Listing Consultation", "reply": "got the listing!", "expect": {"outcome": "met", "appt_met_date": "2026-11-24", "signed": null, "agreement_type": "listing_agreement"}},
+  {"appt_type": "Seller Listing Consultation", "reply": "met, we're listing it in January", "expect": {"outcome": "met", "signed": null}},
+  {"appt_type": "Seller Listing Consultation", "reply": "took the listing, signed at the appt", "expect": {"outcome": "met", "signed": "True", "signed_date": "2026-11-24", "agreement_type": "listing_agreement"}},
+  {"appt_type": "Seller Listing Consultation", "conversation": ["AGENT: got the listing", "US: Got it, SISU updated for Susan Steg: Appt met 11/24. Did they sign the listing agreement at the appointment, or is it being sent out to sign?"], "reply": "signed at the appt", "expect": {"signed": "True"}},
+  {"appt_type": "Seller Listing Consultation", "conversation": ["AGENT: got the listing", "US: Got it, SISU updated for Susan Steg: Appt met 11/24. Did they sign the listing agreement at the appointment, or is it being sent out to sign?"], "reply": "sending it over docusign tonight", "expect": {"signed": "False"}},
+  {"appt_type": "Seller Listing Consultation", "conversation": ["AGENT: got the listing", "US: Got it, SISU updated for Susan Steg: Appt met 11/24. Did they sign the listing agreement at the appointment, or is it being sent out to sign?"], "reply": "being sent", "expect": {"signed": "False"}}
 ]
