@@ -328,8 +328,8 @@ const agreementLabel = (parsed, i) =>
   : parsed.agreement_type === "buyer_agreement" ? "Buyer agreement"
   : isSeller(i) ? "Listing agreement" : "Buyer agreement";
 
-// Seller whose listing agreement is going out for signature: thank them and remind them about the
-// SISU Met form (Melanie uses it).
+// Seller whose listing agreement is going out for signature: thank them, remind them about the
+// SISU Met form, and close the check-in (Melanie tracks the signature so she can order photos).
 const MET_FORM_REMINDER = "Reminder: please fill out your SISU Met form for Melanie.";
 const SENT_OUT = /\b(send|sending|sent|being sent|docusign|dotloop|out for signature|waiting on signatures?)\b/i;
 const listingGoingOut = (item, text, parsed) =>
@@ -556,7 +556,8 @@ async function handleReply(env, phone, text, { dryRun }) {
     if (no) {
       const nextNote = parsed.next_step ? ` Noted: ${parsed.next_step}.` : "";
       if (listingGoingOut(item, clean, parsed)) {
-        return signFollowUp({ action: "not_signed_sent_out", client_id: item.client_id, parsed, reply: `Thanks! Noted the listing agreement for ${name} is going out for signature. ${MET_FORM_REMINDER} I'll check back tomorrow on signing.` });
+        // Melanie tracks the signature from here (to order photos), so the check-in ends.
+        return settle({ action: "sent_out_closed", client_id: item.client_id, parsed, reply: `Thanks! Noted the listing agreement for ${name} is going out for signature. ${MET_FORM_REMINDER}` }, removeThis);
       }
       return signFollowUp({ action: "not_signed", client_id: item.client_id, parsed, reply: `Thanks, noted ${name} hasn't signed yet.${nextNote} I'll check back tomorrow.` });
     }
@@ -633,8 +634,11 @@ async function handleReply(env, phone, text, { dryRun }) {
     }
     // Met and clearly not signed yet ("not ready", "sending the BBA"): follow up on signing daily.
     if (parsed.signed === false && !sisuResult.has_signed) {
-      const formNote = listingGoingOut(item, clean, parsed) ? ` Thanks! ${MET_FORM_REMINDER}` : "";
-      return signFollowUp({ action: `${action}_not_signed`, client_id: item.client_id, parsed, sisu: sisuResult, reply: `${reply}${formNote} I'll check back tomorrow on signing.` }, metDate);
+      // Listing agreement going out: Melanie tracks the signature from here, so we're done.
+      if (listingGoingOut(item, clean, parsed)) {
+        return settle({ action: `${action}_sent_out`, client_id: item.client_id, parsed, sisu: sisuResult, reply: `${reply} Thanks! ${MET_FORM_REMINDER}` }, removeThis);
+      }
+      return signFollowUp({ action: `${action}_not_signed`, client_id: item.client_id, parsed, sisu: sisuResult, reply: `${reply} I'll check back tomorrow on signing.` }, metDate);
     }
     return settle({ action, client_id: item.client_id, parsed, sisu: sisuResult, reply }, removeThis);
   };
