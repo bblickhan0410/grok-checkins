@@ -337,7 +337,7 @@ const listingGoingOut = (item, text, parsed) =>
 
 // The agent says the lead is gone ("lost", "went with another agent", "not moving").
 const LOST_RE = /\b(lost|no longer|not working with|went with another|another agent|not moving|dead lead|fell through)\b/i;
-const reschedQuestion = (item) => `did the appt with ${item.client_name} get rescheduled? Reply with the new date, "not yet", or "lost" if they're no longer working with you.`;
+const reschedQuestion = (item) => `did the appt with ${item.client_name} get rescheduled? Reply with the new date, or "lost" if they're no longer working with you.`;
 
 // Carrier rules: the first text to a number must say how to opt out. Later texts skip it to stay short
 // (STOP still works on every text; Twilio handles it).
@@ -352,16 +352,16 @@ async function withOptOutNotice(env, phone, msg) {
 function checkinMessage(n, item, openCount = 1, today = "") {
   const first = item.agent_first_name || "there";
   if (item.stage === "resched_followup") {
-    return `Matt Smith Real Estate Group: Hi ${first}, checking in: ${reschedQuestion(item)} Reply STOP to opt out.`;
+    return `Hi ${first}, ${reschedQuestion(item)} - Matt Smith Real Estate Group`;
   }
   if (isSigningStage(item)) {
-    return `Matt Smith Real Estate Group: Hi ${first}, did ${item.client_name} sign the ${agreementOf(item)} yet? Reply "yes", "not yet", or "no longer working with them." Reply STOP to opt out.`;
+    return `Hi ${first}, did ${item.client_name} sign the ${agreementOf(item)} yet? - Matt Smith Real Estate Group`;
   }
   const appt = `your appt with ${item.client_name} ${item.appt_label || ""}`.trim();
   const queueNote = openCount > 1 ? ` (1 of ${openCount} open appts)` : "";
   // Short and plain; the opt-out line is added to the first text a number ever gets (withOptOutNotice).
   if (n === 1) return `Hi ${first}, how did ${appt} go?${queueNote} - Matt Smith Real Estate Group`;
-  return `Matt Smith Real Estate Group reminder: Hi ${first}, we still need the outcome of ${appt}.${queueNote} A quick reply here updates your records. Reply STOP to opt out.`;
+  return `Hi ${first}, just following up: how did ${appt} go?${queueNote} - Matt Smith Real Estate Group`;
 }
 
 // After a check-in is resolved by a reply: make the agent's next due appointment the active one and
@@ -426,7 +426,7 @@ async function twilioInbound(request, env) {
   const result = await handleReply(env, phone, text, { dryRun: false });
   // Every text we send names the brand, matching the registered sample messages.
   const brand = "Matt Smith Real Estate Group";
-  const reply = result.reply && !result.reply.startsWith(brand) ? `${brand}: ${result.reply}` : result.reply;
+  const reply = result.reply && !result.reply.includes(brand) ? `${result.reply} - ${brand}` : result.reply;
   return twiml(reply);
 }
 
@@ -954,7 +954,8 @@ async function adminStart(request, env) {
 
   const client = await getSisuClient(env, body.client_id);
   const clientName = `${client.first_name || ""} ${client.last_name || ""}`.trim();
-  let phone = normalizePhone(body.agent_phone);
+  // to_test_phone: send to the TEST_PHONE secret (Ben's cell) without typing the number.
+  let phone = body.to_test_phone === true ? normalizePhone(env.TEST_PHONE) : normalizePhone(body.agent_phone);
   let agentFirst = body.agent_first_name || "";
   if (!phone || !agentFirst) {
     const agent = (await getAgents(env)).get(String(client.agent_id));
