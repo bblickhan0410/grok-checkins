@@ -254,10 +254,8 @@ const isSigningStage = (i) => i.stage === "ask_signed" || i.stage === "sign_foll
 // once it ages out of the scan window.
 async function closeResolvedCheckins(env, openIds, unsignedIds) {
   let closed = 0;
-  const list = await env.STATE.list({ prefix: "pending:" });
-  for (const key of list.keys) {
-    const phone = key.name.slice("pending:".length);
-    const items = JSON.parse((await env.STATE.get(key.name)) || "[]");
+  for (const phone of await listPendingPhones(env)) {
+    const items = await getPending(env, phone);
     // Admin-started test check-ins are closed by a reply.
     const keep = items.filter((i) => i.source !== "watcher" || (isSigningStage(i) ? unsignedIds : openIds).has(String(i.client_id)));
     if (keep.length !== items.length) {
@@ -279,10 +277,8 @@ async function sendDueReminders(env, now, local) {
   const maxSends = Number(env.MAX_SENDS_PER_RUN || 25);
   let sends = 0, errors = 0, waiting = 0;
 
-  const list = await env.STATE.list({ prefix: "pending:" });
-  for (const key of list.keys) {
-    const phone = key.name.slice("pending:".length);
-    const items = JSON.parse((await env.STATE.get(key.name)) || "[]");
+  for (const phone of await listPendingPhones(env)) {
+    const items = await getPending(env, phone);
     const due = (i) => now >= new Date(i.send_after || 0);
     let item = items.find((i) => i.active);
     if (!item) item = queueOrder(items.filter(due)).at(0);
@@ -1010,9 +1006,9 @@ async function adminSimulate(request, env) {
 
 async function adminClear(request, env) {
   const body = await request.json();
-  const phone = normalizePhone(body.phone);
+  const phone = body.to_test_phone === true ? normalizePhone(env.TEST_PHONE) : normalizePhone(body.phone);
   if (!phone) return json({ error: "phone required" }, 400);
-  await env.STATE.delete(`pending:${phone}`);
+  await putPending(env, phone, []);
   return json({ ok: true });
 }
 
@@ -1022,11 +1018,10 @@ async function adminRunSchedule(request, env) {
 }
 
 async function adminPending(env) {
-  const list = await env.STATE.list({ prefix: "pending:" });
   const out = [];
-  for (const k of list.keys) {
-    const items = JSON.parse((await env.STATE.get(k.name)) || "[]");
-    out.push({ phone_last4: k.name.slice(-4), items: items.map((i) => ({ client_id: i.client_id, client_name: i.client_name, stage: i.stage || "outcome", active: Boolean(i.active), appt_label: i.appt_label, sent_count: i.sent_count, send_after: i.send_after, send_error: i.send_error })) });
+  for (const phone of await listPendingPhones(env)) {
+    const items = await getPending(env, phone);
+    out.push({ phone_last4: phone.slice(-4), items: items.map((i) => ({ client_id: i.client_id, client_name: i.client_name, stage: i.stage || "outcome", active: Boolean(i.active), appt_label: i.appt_label, sent_count: i.sent_count, send_after: i.send_after, send_error: i.send_error })) });
   }
   return json(out);
 }
@@ -1118,25 +1113,36 @@ async function validTwilioSignature(authToken, url, params, signature) {
   return safeEqual(btoa(bin), signature);
 }
 
-// ================================================================ State (KV)
+// ================================================================ State
+// Check-in queues live in D1 (one row per agent phone), which always returns the latest write.
+// KV could serve a copy up to ~60s old, so a quick second reply acted on the previous state.
+// Everything else (caches, reports, opt-out notices) stays in KV.
 
-async function getPending(env, phone) {
-  return JSON.parse((await env.STATE.get(`pending:${phone}`)) || "[]");
+let pendingTableReady = false;
+async function pendingTable(env) {
+  if (pendingTableReady) return;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS pending (phone TEXT PRIMARY KEY, items TEXT NOT NULL, updated TEXT)").run();
+  pendingTableReady = true;
 }
 
-// Storage allows about one write per second to the same record; if a write is throttled, wait
-// and retry instead of failing the agent's reply.
+async function getPending(env, phone) {
+  await pendingTable(env);
+  const row = await env.DB.prepare("SELECT items FROM pending WHERE phone = ?").bind(phone).first();
+  return row ? JSON.parse(row.items) : [];
+}
+
+// Phones with an open queue (replaces listing KV "pending:" keys).
+async function listPendingPhones(env) {
+  await pendingTable(env);
+  const { results } = await env.DB.prepare("SELECT phone FROM pending ORDER BY phone").all();
+  return results.map((r) => r.phone);
+}
+
 async function putPending(env, phone, items) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      if (items.length === 0) await env.STATE.delete(`pending:${phone}`);
-      else await env.STATE.put(`pending:${phone}`, JSON.stringify(items));
-      return;
-    } catch (err) {
-      if (attempt >= 3) throw err;
-      await new Promise((r) => setTimeout(r, 1100));
-    }
-  }
+  await pendingTable(env);
+  if (items.length === 0) await env.DB.prepare("DELETE FROM pending WHERE phone = ?").bind(phone).run();
+  else await env.DB.prepare("INSERT INTO pending (phone, items, updated) VALUES (?, ?, ?) ON CONFLICT(phone) DO UPDATE SET items = excluded.items, updated = excluded.updated")
+    .bind(phone, JSON.stringify(items), new Date().toISOString()).run();
 }
 
 async function removePendingItem(env, phone, clientId) {

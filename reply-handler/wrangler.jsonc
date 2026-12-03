@@ -7,6 +7,11 @@
   "kv_namespaces": [
     { "binding": "STATE", "id": "c92c0f838fde4281a755489f159dd34a" }
   ],
+  // Check-in queues (one row per agent phone). D1, not KV: KV can serve a copy up to ~60s old,
+  // which made back-to-back replies act on the previous state.
+  "d1_databases": [
+    { "binding": "DB", "database_name": "grok-checkins", "database_id": "a7b74b31-06e1-4ca8-982d-992654c5acd4" }
+  ],
   // Watcher runs every 15 minutes: scans SISU hourly during the day, sends texts in the evening (Central time).
   "triggers": { "crons": ["*/15 * * * *"] },
   "vars": {
