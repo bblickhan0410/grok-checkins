@@ -291,7 +291,7 @@ async function sendDueReminders(env, now, local) {
 
     const n = (item.sent_count || 0) + 1;
     try {
-      const msg = checkinMessage(n, item, items.length, local.date);
+      const msg = await withOptOutNotice(env, phone, checkinMessage(n, item, items.length, local.date));
       await sendSms(env, phone, msg);
       for (const i of items) i.active = i === item;
       item.history = [...(item.history || []), { w: "us", t: msg }].slice(-12);
@@ -339,6 +339,16 @@ const listingGoingOut = (item, text, parsed) =>
 const LOST_RE = /\b(lost|no longer|not working with|went with another|another agent|not moving|dead lead|fell through)\b/i;
 const reschedQuestion = (item) => `did the appt with ${item.client_name} get rescheduled? Reply with the new date, "not yet", or "lost" if they're no longer working with you.`;
 
+// Carrier rules: the first text to a number must say how to opt out. Later texts skip it to stay short
+// (STOP still works on every text; Twilio handles it).
+async function withOptOutNotice(env, phone, msg) {
+  if (/reply stop/i.test(msg)) return msg;
+  const key = `optout_notice:${phone}`;
+  if (await env.STATE.get(key)) return msg;
+  await env.STATE.put(key, new Date().toISOString());
+  return `${msg}${/[.?!)]$/.test(msg) ? "" : "."} Reply STOP to opt out.`;
+}
+
 function checkinMessage(n, item, openCount = 1, today = "") {
   const first = item.agent_first_name || "there";
   if (item.stage === "resched_followup") {
@@ -348,12 +358,9 @@ function checkinMessage(n, item, openCount = 1, today = "") {
     return `Matt Smith Real Estate Group: Hi ${first}, did ${item.client_name} sign the ${agreementOf(item)} yet? Reply "yes", "not yet", or "no longer working with them." Reply STOP to opt out.`;
   }
   const appt = `your appt with ${item.client_name} ${item.appt_label || ""}`.trim();
-  const queueNote = openCount > 1 ? ` (1 of ${openCount} open appts; we'll go one at a time)` : "";
-  // Texting on the appointment day itself: we know the day, so only the outcome is needed.
-  const dayKnown = item.appt_date && item.appt_date === today;
-  const ag = agreementOf(item);
-  const how = dayKnown ? `Reply with the outcome, e.g. "met, signed ${ag}" or "no show, rescheduling."` : `Reply with the outcome and day, e.g. "met Tue, signed ${ag}" or "no show, rescheduling."`;
-  if (n === 1) return `Matt Smith Real Estate Group: Hi ${first}, how did ${appt} go?${queueNote} ${how} Reply STOP to opt out.`;
+  const queueNote = openCount > 1 ? ` (1 of ${openCount} open appts)` : "";
+  // Short and plain; the opt-out line is added to the first text a number ever gets (withOptOutNotice).
+  if (n === 1) return `Hi ${first}, how did ${appt} go?${queueNote} - Matt Smith Real Estate Group`;
   return `Matt Smith Real Estate Group reminder: Hi ${first}, we still need the outcome of ${appt}.${queueNote} A quick reply here updates your records. Reply STOP to opt out.`;
 }
 
@@ -976,7 +983,7 @@ async function adminStart(request, env) {
   } else {
     const msg = checkinMessage(1, record, pending.length + 1, todayInfo(env).date);
     if (body.send === true) {
-      try { await sendSms(env, phone, msg); sent = true; } catch (err) { sendError = String(err); }
+      try { await sendSms(env, phone, await withOptOutNotice(env, phone, msg)); sent = true; } catch (err) { sendError = String(err); }
     }
     record.history = [{ w: "us", t: msg }];
     record.followups = 0;
